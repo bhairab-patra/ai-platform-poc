@@ -1,0 +1,38 @@
+spring:
+  application:
+    name: admin-hub-poc
+
+  # In-memory store — no datasource needed for this POC
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+
+server:
+  port: 8080
+  servlet:
+    context-path: /
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+
+logging:
+  level:
+    com.ids.adminhub: DEBUG
+    root: INFO
+
+---
+# CI profile — activated inside the GitLab pipeline
+spring:
+  config:
+    activate:
+      on-profile: ci
+
+logging:
+  level:
+    com.ids.adminhub: INFO

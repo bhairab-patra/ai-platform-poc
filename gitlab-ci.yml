@@ -1,0 +1,298 @@
+# =============================================================
+# .gitlab-ci.yml — admin-hub-poc AI-driven pipeline
+#
+# Stages:
+#   build     → compile + unit test (Maven)
+#   ai-review → AI code review posted to MR (Claude)
+#   package   → build & push Docker image to ECR
+#   tf-plan   → terraform plan + AI plan review (Claude)
+#   deploy    → terraform apply → ECS dev deployment
+#   verify    → hit the live health endpoint to confirm up
+#   ai-test   → AI generates Cucumber feature files
+#
+# Required CI/CD variables (Settings → CI/CD → Variables):
+#   ANTHROPIC_API_KEY   — Claude API key
+#   GITLAB_PAT          — GitLab personal access token (for MR notes)
+#   AWS_ACCESS_KEY_ID   — AWS credentials
+#   AWS_SECRET_ACCESS_KEY
+#   AWS_DEFAULT_REGION  — e.g. us-east-1
+# =============================================================
+
+stages:
+  - build
+  - ai-review
+  - package
+  - tf-plan
+  - deploy
+  - verify
+  - ai-test
+
+# ── Global variables ────────────────────────────────────────
+variables:
+  APP_NAME: admin-hub-poc
+  MAVEN_IMAGE: maven:3.9.10-eclipse-temurin-17-noble
+  TF_IMAGE: hashicorp/terraform:1.8
+  AWS_ECR_REGION: $AWS_DEFAULT_REGION
+  IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+
+# ── Default settings ────────────────────────────────────────
+default:
+  interruptible: true
+
+# ═══════════════════════════════════════════════════════════
+# STAGE 1 — BUILD
+# Compile, run unit tests, collect coverage
+# ═══════════════════════════════════════════════════════════
+maven-build:
+  stage: build
+  image: $MAVEN_IMAGE
+  script:
+    - mvn clean verify -B -q
+    - echo "Tests passed. Coverage report in target/site/jacoco/"
+  artifacts:
+    paths:
+      - target/*.jar
+      - target/site/jacoco/
+    reports:
+      junit: target/surefire-reports/*.xml
+    expire_in: 1 hour
+  # When this job fails, the AI explainer fires automatically
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" = "failed" ]; then
+        echo "Build failed — triggering AI failure analysis..."
+        bash scripts/ai_explain_failure.sh
+      fi
+  coverage: '/Total.*?([0-9]{1,3})%/'
+
+# ═══════════════════════════════════════════════════════════
+# STAGE 2 — AI CODE REVIEW
+# Claude reviews the diff and posts a comment to the MR
+# Only runs on merge request pipelines
+# ═══════════════════════════════════════════════════════════
+ai-code-review:
+  stage: ai-review
+  image: alpine:3.19
+  before_script:
+    - apk add --no-cache curl jq git
+  script:
+    - |
+      echo "=== AI CODE REVIEWER ==="
+
+      # Get the list of changed Java files in this MR
+      CHANGED_FILES=$(git diff --name-only origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME...HEAD \
+        | grep '\.java$' | head -10 || echo "")
+
+      if [ -z "$CHANGED_FILES" ]; then
+        echo "No Java files changed — skipping AI review."
+        exit 0
+      fi
+
+      # Build a combined diff (max 4000 chars to stay within token budget)
+      DIFF=$(git diff origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME...HEAD \
+        -- '*.java' | head -c 4000)
+
+      AI_RESPONSE=$(curl -s https://api.anthropic.com/v1/messages \
+        --header "x-api-key: $ANTHROPIC_API_KEY" \
+        --header "anthropic-version: 2023-06-01" \
+        --header "content-type: application/json" \
+        --data "$(jq -n \
+          --arg diff "$DIFF" \
+          '{
+            model: "claude-sonnet-4-20250514",
+            max_tokens: 600,
+            messages: [{
+              role: "user",
+              content: ("You are a senior Java developer reviewing a Spring Boot code change.\n\nGit diff:\n```diff\n" + $diff + "\n```\n\nProvide a concise review:\n1. What this change does (1 sentence)\n2. Any bugs or edge cases missed\n3. Any Spring Boot / REST API best practice violations\n4. One improvement suggestion\n\nBe direct. If the code looks good, say so.")
+            }]
+          }')")
+
+      REVIEW=$(echo "$AI_RESPONSE" | jq -r '.content[0].text // "Review unavailable."')
+
+      echo "=== AI REVIEW RESULT ==="
+      echo "$REVIEW"
+
+      # Post to MR as a note
+      NOTE="### 🤖 AI code review\n\n$REVIEW\n\n---\n*Reviewed by Claude · Commit \`$CI_COMMIT_SHORT_SHA\`*"
+      curl -s --request POST \
+        --header "PRIVATE-TOKEN: $GITLAB_PAT" \
+        --header "Content-Type: application/json" \
+        "https://gitlab.com/api/v4/projects/$CI_PROJECT_ID/merge_requests/$CI_MERGE_REQUEST_IID/notes" \
+        --data "$(jq -n --arg body "$NOTE" '{body: $body}')" > /dev/null
+
+      echo "Review posted to MR !$CI_MERGE_REQUEST_IID"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+# ═══════════════════════════════════════════════════════════
+# STAGE 3 — PACKAGE
+# Build Docker image and push to ECR
+# ═══════════════════════════════════════════════════════════
+docker-build-push:
+  stage: package
+  image: docker:24
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  before_script:
+    - apk add --no-cache aws-cli
+    - aws ecr get-login-password --region $AWS_DEFAULT_REGION
+        | docker login --username AWS --password-stdin
+          $(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
+  script:
+    - |
+      ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+      ECR_URL="$ACCOUNT.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$APP_NAME-dev"
+
+      docker build -t "$ECR_URL:$IMAGE_TAG" -t "$ECR_URL:latest" .
+      docker push "$ECR_URL:$IMAGE_TAG"
+      docker push "$ECR_URL:latest"
+
+      echo "IMAGE_URL=$ECR_URL:$IMAGE_TAG" >> build.env
+  artifacts:
+    reports:
+      dotenv: build.env
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" = "failed" ]; then
+        apk add --no-cache curl jq
+        bash scripts/ai_explain_failure.sh
+      fi
+
+# ═══════════════════════════════════════════════════════════
+# STAGE 4 — TF PLAN + AI REVIEW
+# Run terraform plan, let Claude review it, block if destructive
+# ═══════════════════════════════════════════════════════════
+terraform-plan:
+  stage: tf-plan
+  image: $TF_IMAGE
+  before_script:
+    - apk add --no-cache curl jq
+    - cd terraform
+    - terraform init -input=false
+  script:
+    - |
+      terraform plan \
+        -var="image_tag=$IMAGE_TAG" \
+        -var="environment=dev" \
+        -out=tfplan \
+        -input=false
+
+      terraform show -json tfplan > tfplan.json
+
+      echo "=== Running AI Terraform review ==="
+      cd ..
+      TF_PLAN_JSON=terraform/tfplan.json bash scripts/ai_tf_review.sh
+  artifacts:
+    paths:
+      - terraform/tfplan
+      - terraform/tfplan.json
+    expire_in: 30 min
+
+# ═══════════════════════════════════════════════════════════
+# STAGE 5 — DEPLOY to DEV
+# Apply the approved terraform plan → ECS rolls out new image
+# ═══════════════════════════════════════════════════════════
+terraform-apply-dev:
+  stage: deploy
+  image: $TF_IMAGE
+  before_script:
+    - cd terraform
+    - terraform init -input=false
+  script:
+    - terraform apply -input=false -auto-approve tfplan
+    - echo "Dev deployment complete."
+    - terraform output -json > ../tf-outputs.json
+  artifacts:
+    paths:
+      - tf-outputs.json
+    expire_in: 1 hour
+  environment:
+    name: dev
+    url: $ALB_URL
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" = "failed" ]; then
+        apk add --no-cache curl jq
+        bash scripts/ai_explain_failure.sh
+      fi
+
+# ═══════════════════════════════════════════════════════════
+# STAGE 6 — VERIFY
+# Hit the live health endpoint. AI confirms service is healthy.
+# ═══════════════════════════════════════════════════════════
+ai-health-verify:
+  stage: verify
+  image: alpine:3.19
+  before_script:
+    - apk add --no-cache curl jq
+  script:
+    - |
+      ALB_URL=$(cat tf-outputs.json | jq -r '.alb_dns_name.value')
+      HEALTH_URL="$ALB_URL/api/v1/admin/users/health"
+
+      echo "Waiting for service to become healthy at $HEALTH_URL ..."
+
+      # Poll up to 3 minutes
+      for i in $(seq 1 18); do
+        STATUS=$(curl -sf "$HEALTH_URL" 2>/dev/null | jq -r '.status' || echo "DOWN")
+        if [ "$STATUS" = "UP" ]; then
+          echo "✅ Service is UP after $((i * 10))s"
+          break
+        fi
+        echo "  Attempt $i/18 — still waiting..."
+        sleep 10
+      done
+
+      if [ "$STATUS" != "UP" ]; then
+        echo "❌ Service did not become healthy in time."
+        exit 1
+      fi
+
+      # Pull the full health payload and ask Claude to summarise
+      HEALTH_JSON=$(curl -sf "$HEALTH_URL")
+      AI_RESPONSE=$(curl -s https://api.anthropic.com/v1/messages \
+        --header "x-api-key: $ANTHROPIC_API_KEY" \
+        --header "anthropic-version: 2023-06-01" \
+        --header "content-type: application/json" \
+        --data "$(jq -n \
+          --arg health "$HEALTH_JSON" \
+          --arg url "$ALB_URL" \
+          '{
+            model: "claude-sonnet-4-20250514",
+            max_tokens: 200,
+            messages: [{
+              role: "user",
+              content: ("The following Spring Boot service just deployed to dev.\nHealth response: " + $health + "\nBase URL: " + $url + "\n\nWrite a 2-sentence deployment success summary for the team Slack channel. Include the URL and what the service does.")
+            }]
+          }')")
+
+      SUMMARY=$(echo "$AI_RESPONSE" | jq -r '.content[0].text // "Deployed successfully."')
+      echo ""
+      echo "=== AI DEPLOYMENT SUMMARY ==="
+      echo "$SUMMARY"
+      echo "API Base: $ALB_URL/api/v1/admin/users"
+
+# ═══════════════════════════════════════════════════════════
+# STAGE 7 — AI TEST GENERATION
+# Claude generates Cucumber .feature files from the controller
+# Run once after first deploy; commit the output files
+# ═══════════════════════════════════════════════════════════
+ai-generate-tests:
+  stage: ai-test
+  image: alpine:3.19
+  before_script:
+    - apk add --no-cache curl jq bash
+  script:
+    - bash scripts/ai_generate_cucumber.sh
+    - echo "Generated files:"
+    - find cucumber/src -name "*.feature" -o -name "*Steps.java" | sort
+  artifacts:
+    paths:
+      - cucumber/src/test/resources/features/
+      - cucumber/src/test/java/
+    expire_in: 1 week
+  # Run manually — review the generated files, commit them, then enable Cucumber
+  when: manual
+  allow_failure: true
